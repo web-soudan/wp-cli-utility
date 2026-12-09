@@ -53,6 +53,9 @@ Options:
   --fs-root=DIR            既定: ./files
 
   相対パスは app/public 基準です。秘密鍵と state は app/public（Web の公開フォルダ）の外に置いてください。
+  --no-set-table-prefix    pull 後に wp-config の table_prefix をコピー元に合わせない
+                           （既定では、接頭辞が違えば wp-config を書き換えます。reprint はコピー元の
+                             接頭辞のままテーブルを作るため。変更前の wp-config.php は app/reprint に保存します）
   --no-link-wp-content     pull 後に app/public/wp-content を symlink にしない
                            （既定では、pull した wp-content への symlink にします。
                              既存の wp-content は wp-content.bak-<日時> にリネームして残します）
@@ -220,6 +223,19 @@ create_key() {
   show_enroll_guide "$token" "$key_id"
 }
 
+# wp-config.php を書き換える前に app/reprint へ保存する（DB のパスワードがあるため公開フォルダには置かない）
+backup_wp_config() {
+  local config f
+  config="$(lw wp config path | tail -n 1)" || config=""
+  [[ -f "$config" ]] || config="$PUBLIC_DIR/wp-config.php"
+  f="$REPRINT_DIR/wp-config.php.bak-$(date +%Y%m%d-%H%M%S)"
+  if ! { cp -p "$config" "$f" && chmod 600 "$f"; }; then
+    warn "wp-config.php を保存できなかったため、変更しません: $f"
+    return 1
+  fi
+  info "変更前の wp-config.php を保存しました: $f"
+}
+
 # fs-root 内の wp-content を指す symlink のパス（fs-root が相対なら app/public からの相対パス）
 link_target_for() {
   local root="${FS_ROOT%/}"
@@ -266,7 +282,7 @@ while [[ "$REMOTE" == */ ]]; do REMOTE="${REMOTE%/}"; done
 OPT_DB=""; OPT_USER=""; OPT_PASS=""; OPT_PASS_SET=0; OPT_HOST=""; OPT_PORT=""; OPT_URL=""
 # PHAR・STATE_DIR・KEY_PATH の既定値は app/public の場所が分かってから決める（app/reprint/ 配下）
 KEY_PATH=""; PHAR=""; STATE_DIR=""; FS_ROOT="./files"
-DRY_RUN=0; ASSUME_YES=0; LINK_WP_CONTENT=1
+DRY_RUN=0; ASSUME_YES=0; LINK_WP_CONTENT=1; SET_TABLE_PREFIX=1
 PASSTHRU=()
 
 while [[ $# -gt 0 ]]; do
@@ -283,6 +299,7 @@ while [[ $# -gt 0 ]]; do
     --fs-root=*)          FS_ROOT="${1#*=}" ;;
     --target-engine=*)    [[ "${1#*=}" == "mysql" ]] || die "このスクリプトは --target-engine=mysql 専用です" ;;
     --no-link-wp-content) LINK_WP_CONTENT=0 ;;
+    --no-set-table-prefix) SET_TABLE_PREFIX=0 ;;
     -n|--dry-run)         DRY_RUN=1 ;;
     -y|--yes)             ASSUME_YES=1 ;;
     -h|--help)            usage; exit 0 ;;
@@ -335,6 +352,7 @@ for v in CFG_DB CFG_USER CFG_HOST; do
   [[ "${!v:-__ERR__}" != "__ERR__" ]] || die "wp-config.php から ${v#CFG_} を取得できませんでした（$PUBLIC_DIR/wp-config.php を確認してください）"
 done
 [[ "${CFG_PASS:-__ERR__}" != "__ERR__" ]] || CFG_PASS=""
+[[ "${CFG_PREFIX:-__ERR__}" != "__ERR__" ]] || CFG_PREFIX=""
 # DB に繋がらないと pull もできないので、--new-site-url の有無に関わらずここで止める
 if [[ "${HOME_ERR:-}" == *データベース接続* || "${HOME_ERR:-}" == *"database connection"* ]]; then
   die "サイト「${SITE}」の DB に接続できません（${HOME_ERR}）。Local でサイトが起動しているか確認してください。"
@@ -427,6 +445,7 @@ cat >&2 <<EOF
   ファイル     : $FS_ROOT  (state: $STATE_DIR)
   reprint.phar : $PHAR_PATH$( [[ $PHAR_MISSING -eq 1 ]] && printf '  ※ 無いため実行時にダウンロードします' )
   秘密鍵       : ${KEY_LABEL}
+  接頭辞       : wp-config は ${CFG_PREFIX:-不明}。$( [[ $SET_TABLE_PREFIX -eq 1 && "$TARGET_DB" == "$CFG_DB" ]] && echo "コピー元と違えば pull 後に wp-config の table_prefix を合わせる（変更前の wp-config.php は app/reprint に保存）" || echo "変更しない" )
   wp-content   : $( [[ $LINK_WP_CONTENT -eq 1 ]] && echo "pull 後に $FS_ROOT 内の wp-content への symlink にする（既存の実ディレクトリは wp-content.bak-<日時> に退避）" || echo "変更しない" )
 
 EOF
@@ -529,16 +548,30 @@ if [[ $status -ne 0 ]]; then
   exit "$status"
 fi
 
-# ---- 後処理のヒント -----------------------------------------------------
-META="$(lw php "$PHAR" pull-metadata "$REMOTE" --state-dir="$STATE_DIR" | head -n 1)" || META=""
+# ---- 後処理 -------------------------------------------------------------
+# 出力全体を受け取ってから sourceSite の行を選ぶ（head で途中で閉じると php が SIGPIPE で失敗し、値を取りこぼすため）
+META_OUT="$(lw php "$PHAR" pull-metadata "$REMOTE" --state-dir="$STATE_DIR")" || META_OUT=""
+META="$(grep -m1 '"sourceSite"' <<< "$META_OUT" || true)"
 REMOTE_PREFIX="$(json_str tablePrefix "$META")"
 CONTENT_DIR="$(json_str contentDirectory "$META")"
 
 echo >&2
 info "pull が完了しました"
-if [[ -n "$REMOTE_PREFIX" && "$REMOTE_PREFIX" != "$CFG_PREFIX" ]]; then
-  warn "テーブル接頭辞が違います（コピー元: $REMOTE_PREFIX / wp-config: ${CFG_PREFIX}）。サイトに反映するには:"
-  printf '    local-wp %q -- wp config set table_prefix %q --type=variable\n' "$SITE" "$REMOTE_PREFIX" >&2
+
+# reprint はコピー元の接頭辞のままテーブルを作るため、wp-config の table_prefix を合わせないとサイトに反映されない
+if [[ -z "$REMOTE_PREFIX" ]]; then
+  warn "pull-metadata からコピー元のテーブル接頭辞を取得できませんでした。サイトに反映されない場合は、wp-config の table_prefix (${CFG_PREFIX}) と DB のテーブル名を確認してください"
+elif [[ "$REMOTE_PREFIX" != "$CFG_PREFIX" ]]; then
+  SET_PREFIX_CMD="$(printf 'local-wp %q -- wp config set table_prefix %q --type=variable' "$SITE" "$REMOTE_PREFIX")"
+  if [[ $SET_TABLE_PREFIX -ne 1 || "$TARGET_DB" != "$CFG_DB" ]]; then
+    warn "テーブル接頭辞が違います（コピー元: $REMOTE_PREFIX / wp-config: ${CFG_PREFIX}）。サイトに反映するには:"
+    printf '    %s\n' "$SET_PREFIX_CMD" >&2
+  elif backup_wp_config && lw wp config set table_prefix "$REMOTE_PREFIX" --type=variable >/dev/null; then
+    info "wp-config の table_prefix を ${CFG_PREFIX} から ${REMOTE_PREFIX} に変更しました（元の ${CFG_PREFIX} で始まるテーブルは DB に残っています。ログインはコピー元のユーザーで行います）"
+  else
+    warn "wp-config の table_prefix を変更できませんでした。手動で実行してください:"
+    printf '    %s\n' "$SET_PREFIX_CMD" >&2
+  fi
 fi
 if [[ "$TARGET_DB" != "$CFG_DB" ]]; then
   warn "wp-config の DB_NAME は「${CFG_DB}」のままです。サイトに反映するには:"
