@@ -3,8 +3,8 @@ shopt -s expand_aliases
 
 
 ## 日本語化
-wp core language install ja
-wp core language activate ja
+wp language core install ja
+wp site switch-language ja
 
 
 ## いろいろなプラグインをインストール
@@ -61,8 +61,8 @@ wp option update time_format 'H:i'
 
 
 ## プラグインとテーマのアップデート
-wp plugin update-all
-wp theme update-all
+wp plugin update --all
+wp theme update --all
 
 ## 翻訳ファイルのアップデート
 wp language core update

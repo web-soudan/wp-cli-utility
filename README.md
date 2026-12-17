@@ -106,7 +106,7 @@ curl -fsSL https://raw.githubusercontent.com/web-soudan/wp-cli-utility/main/repr
 
 ## その他のスクリプト
 
-いずれも WordPress のフォルダに移動してから実行します。以下の `/path/to/wp-cli-utility` は、このリポジトリを置いた場所に読み替えてください。
+WordPress のフォルダに移動してから実行します。以下の `/path/to/wp-cli-utility` は、このリポジトリを置いた場所に読み替えてください。
 
 ### get-remote-wp.sh
 
@@ -118,7 +118,7 @@ All-in-One WP Migration のバックアップファイル（`.wpress`）を、UR
 
 ### init.sh
 
-新しく作った WordPress に、プラグイン（WP Multibyte Patch など）、日本の日付形式とタイムゾーンを設定します。テーマ確認用のテストデータも入れられます。プラグインとテストデータは、入れるかどうかを実行時に選べます。テストデータを入れると、最初からある投稿（ID 1）は削除されます。
+新しく作った WordPress を日本語に切り替え、日本の日付形式とタイムゾーンを設定し、プラグイン・テーマ・翻訳を更新します。プラグイン（WP Multibyte Patch など）とテーマ確認用のテストデータを入れるかどうかは、実行時に選べます。テストデータを入れると、最初からある投稿（ID 1）は削除されます。
 
 ```bash
 /path/to/wp-cli-utility/init.sh
@@ -127,6 +127,8 @@ All-in-One WP Migration のバックアップファイル（`.wpress`）を、UR
 ### check-wp.sh
 
 サイト URL、WordPress のバージョン、管理者メールアドレス、プラグインの一覧を表示します。`wp-content/uploads` に PHP ファイルがあれば、それも表示します。通常このフォルダに PHP ファイルは置かれないため、見つかったら不正なファイルでないか確認してください。
+
+実行したフォルダより下にあるサイトをすべて調べるので、複数のサイトが入ったフォルダで実行すれば、まとめて確認できます。
 
 ```bash
 /path/to/wp-cli-utility/check-wp.sh
@@ -142,7 +144,7 @@ All-in-One WP Migration のバックアップファイル（`.wpress`）を、UR
 
 ### add_redirect_rules.sh
 
-`wp-content/uploads` へのアクセスを本番サイトへリダイレクトする設定を、`.htaccess` に追加します。`--delete` で設定を取り除けます。
+`wp-content/uploads` へのアクセスを本番サイトへリダイレクトする設定を、`.htaccess` の先頭に追加します。手元にファイルがある場合も、本番サイトのものが表示されます。`--delete` で設定を取り除けます。
 
 ```bash
 /path/to/wp-cli-utility/add_redirect_rules.sh https://example.com
@@ -152,7 +154,3 @@ All-in-One WP Migration のバックアップファイル（`.wpress`）を、UR
 ## 既知の問題
 
 - **reprint-*.sh**: コピー元が `http://` の場合、`--insecure` を付けるだけでは鍵の作成や `wp-content` の切り替えができません。`reprint-rs.sh` と `reprint-instawp.sh` では、先に `export REPRINT_INSECURE_TLS=1` を実行すると避けられます（通信は暗号化されません）。`reprint-local.sh` ではこの方法が効かないため、`https://` の URL を使ってください。
-- **init.sh**: 日本語への切り替えと、プラグイン・テーマの更新は、WP-CLI 2.12 に無いコマンドを使っているため失敗します。ほかの設定は続けて行われます。
-- **check-wp.sh**: 下の階層にある複数のサイトをまとめて調べることはできません。サイトごとに、WordPress のフォルダで実行してください。
-- **add_redirect_rules.sh**: 設定を `.htaccess` の末尾に追加するため、WordPress の標準の設定が先に働き、手元に無いファイルはリダイレクトされません。追加された部分を `# BEGIN WordPress` より上に移すと働きます。
-- **get-remote-wp.sh**: `wp rewrite flush` のオプションの書き間違い（`—hard`）により、復元の後の処理が途中で止まります。復元自体はその前に終わっています。
