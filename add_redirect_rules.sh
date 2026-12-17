@@ -37,7 +37,7 @@ RewriteRule ^(wp-content/uploads/.*)$ $redirect_url/\$1 [R=301,L]
 "
 
 # 開始コメントの有無をチェック
-if grep -q "^$start_comment$" "$htaccess_file"; then
+if [ -f "$htaccess_file" ] && grep -q "^$start_comment$" "$htaccess_file"; then
   echo "$start_comment section found in $htaccess_file. Removing..."
 
   # 開始コメントと終了コメントの間の行を削除
@@ -52,9 +52,12 @@ if grep -q "^$start_comment$" "$htaccess_file"; then
   fi
 fi
 
-# 改行、開始コメント、リダイレクトルール、終了コメントを追加
-echo "" >> "$htaccess_file"  # 空行を追加
-echo "$start_comment" >> "$htaccess_file"
-echo "$redirect_rules" >> "$htaccess_file"
-echo "$end_comment" >> "$htaccess_file"
+# 開始コメント、リダイレクトルール、終了コメントを先頭に追加。
+# WordPress の標準のルールより後ろに置くと、手元に無いファイルが先に index.php へ送られ、リダイレクトされないため
+{
+  echo "$start_comment"
+  echo "$redirect_rules"
+  echo "$end_comment"
+  if [ -f "$htaccess_file" ]; then cat "$htaccess_file"; fi
+} > tempfile && cat tempfile > "$htaccess_file" && rm tempfile
 echo "Redirect rules added to $htaccess_file"

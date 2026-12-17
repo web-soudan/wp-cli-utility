@@ -109,6 +109,11 @@ Options:
                            WordPress のフォルダ内に置いてください
   --php=BIN                reprint と wp-cli を実行する PHP（既定: php。7.4 未満なら
                            /usr/bin/php8.x・/usr/local/php/8.x/bin/php などから一番新しいものを自動で選びます）
+  --db-only                DB だけをコピーする（reprint pull-db）。ファイルは取得せず、wp-content も変えません
+  --files-only             ファイルだけをコピーする（reprint pull-files）。DB と table_prefix は変えません。
+                           --include=SOURCE / --exclude=SOURCE で対象を絞れます（例: --include=:wp-uploads:）。
+                           一部だけ取得するときは、symlink がまだ無ければ wp-content を切り替えません
+                           （rsync で同期するサーバーでは、取得したファイルの追加・上書きだけを行い、削除はしません）
   --no-set-table-prefix    pull 後に wp-config の table_prefix をコピー元に合わせない
                            （既定では、接頭辞が違えば wp-config を書き換えます。reprint はコピー元の
                              接頭辞のままテーブルを作り、簡単インストールの接頭辞はランダムなことが多いため。
@@ -142,6 +147,8 @@ Examples:
   reprint-rs.sh https://user:pass@example.com
   reprint-rs.sh https://example.com --path=~/example.com/public_html --dry-run
   reprint-rs.sh https://example.com --php=/usr/bin/php8.2 --target-db=reprint_copy
+  reprint-rs.sh https://example.com --db-only
+  reprint-rs.sh https://example.com --files-only --include=:wp-uploads:
 EOF
 }
 
@@ -511,6 +518,45 @@ adjust_debug_settings() {
   fi
 }
 
+# --files-only に渡された --include / --exclude / --remap により、wp-content の一部しか取得しない可能性があるか
+is_partial_files_pull() {
+  local a opt="" val has_include=0 has_content=0
+  for a in ${PASSTHRU[@]+"${PASSTHRU[@]}"}; do
+    if [[ -n "$opt" ]]; then
+      val="$a"
+    else
+      case "$a" in
+        --remap|--remap=*)          return 0 ;;
+        --include|--only|--exclude) opt="$a"; continue ;;
+        --include=*|--only=*|--exclude=*) opt="${a%%=*}"; val="${a#*=}" ;;
+        *) continue ;;
+      esac
+    fi
+    if [[ "$opt" == --exclude ]]; then
+      [[ "$val" == :wp-core: ]] || return 0
+    else
+      has_include=1
+      if [[ "$val" == :wp-content: ]]; then has_content=1; fi
+    fi
+    opt=""
+  done
+  [[ $has_include -eq 1 && $has_content -eq 0 ]]
+}
+
+# 別の種類の pull が途中で止まっていると reprint は実行を断るため、先に終わらせる方法を案内する。該当しなければ失敗を返す
+show_unfinished_guide() {
+  local other opt
+  other="$(sed -n 's/.*Another command is already in progress: \([a-z-]*\)\..*/\1/p' "$1" 2>/dev/null | head -n 1)" || other=""
+  case "$other" in
+    pull)       opt="--db-only / --files-only を付けずに" ;;
+    pull-db)    opt="--db-only を付けて" ;;
+    pull-files) opt="--files-only を付けて" ;;
+    *)          return 1 ;;
+  esac
+  warn "前回の reprint ${other} が途中で止まっているため、reprint ${PULL_COMMAND} を実行できません。"
+  warn "  先に ${opt}実行して前回の続きを終わらせてから、もう一度実行してください。"
+}
+
 # fs-root 内の wp-content を指す symlink のパス（fs-root が相対なら WordPress のフォルダからの相対パス）
 link_target_for() {
   local root="${FS_ROOT%/}"
@@ -549,7 +595,7 @@ link_wp_content() {
 # 上書き・削除する元のファイルは、Web から読めない作業フォルダの wp-content.bak-<日時> に退避する
 sync_wp_content() {
   local pulled_dir content_dir backup entry name
-  local excludes=()
+  local excludes=() delete_opts=(--delete)
   pulled_dir="$(link_target_for "$1")"
   [[ "$pulled_dir" == /* ]] || pulled_dir="$PUBLIC_DIR/$pulled_dir"
   [[ -d "$pulled_dir" ]] || { warn "pull した wp-content が見つかりません: $pulled_dir"; return 1; }
@@ -566,9 +612,11 @@ sync_wp_content() {
     fi
   done
 
-  # 同期（pull した側にないファイルは削除し、上書き・削除する元のファイルは退避する）
+  # 同期（pull した側にないファイルは削除し、上書き・削除する元のファイルは退避する）。
+  # 一部のファイルだけを取得したときは、取得していないだけのファイルまで消さないよう、削除はしない
+  if [[ $PARTIAL_FILES -eq 1 ]]; then delete_opts=(); fi
   info "pull した wp-content を wp-content に同期しています..."
-  if ! rsync -a --delete --backup --backup-dir="$backup" ${excludes[@]+"${excludes[@]}"} "$pulled_dir/" "$content_dir/"; then
+  if ! rsync -a ${delete_opts[@]+"${delete_opts[@]}"} --backup --backup-dir="$backup" ${excludes[@]+"${excludes[@]}"} "$pulled_dir/" "$content_dir/"; then
     warn "wp-content の同期に失敗しました。同じコマンドを再実行すると同期し直します（pull は続きから再開します）"
     return 1
   fi
@@ -592,7 +640,7 @@ while [[ "$REMOTE" == */ ]]; do REMOTE="${REMOTE%/}"; done
 WP_PATH="."; OPT_WORK_DIR=""
 OPT_DB=""; OPT_USER=""; OPT_PASS=""; OPT_PASS_SET=0; OPT_HOST=""; OPT_PORT=""; OPT_URL=""
 OPT_KEY_PATH=""; OPT_PHAR=""; OPT_STATE_DIR=""; FS_ROOT="./.reprint-files"
-DRY_RUN=0; ASSUME_YES=0; LINK_WP_CONTENT=1; SET_TABLE_PREFIX=1; KEEP_DEBUG_SETTINGS=0
+DRY_RUN=0; ASSUME_YES=0; LINK_WP_CONTENT=1; SET_TABLE_PREFIX=1; KEEP_DEBUG_SETTINGS=0; DB_ONLY=0; FILES_ONLY=0
 PASSTHRU=()
 
 while [[ $# -gt 0 ]]; do
@@ -611,6 +659,8 @@ while [[ $# -gt 0 ]]; do
     --fs-root=*)          FS_ROOT="${1#*=}" ;;
     --php=*)              PHP_BIN="${1#*=}"; PHP_SET=1 ;;
     --target-engine=*)    [[ "${1#*=}" == "mysql" ]] || die "このスクリプトは --target-engine=mysql 専用です" ;;
+    --db-only)            DB_ONLY=1 ;;
+    --files-only)         FILES_ONLY=1 ;;
     --no-link-wp-content) LINK_WP_CONTENT=0 ;;
     --no-set-table-prefix) SET_TABLE_PREFIX=0 ;;
     --keep-debug-settings) KEEP_DEBUG_SETTINGS=1 ;;
@@ -622,6 +672,17 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+
+# reprint のどのコマンドを使うか（pull: ファイルと DB / pull-db: DB だけ / pull-files: ファイルだけ）
+[[ $DB_ONLY -eq 1 && $FILES_ONLY -eq 1 ]] && die "--db-only と --files-only は同時に指定できません（両方コピーするなら、どちらも付けずに実行してください）"
+PULL_COMMAND="pull"; PULL_LABEL="ファイルと DB"; USE_DB=1; USE_FILES=1; PARTIAL_FILES=0
+if [[ $DB_ONLY -eq 1 ]]; then
+  PULL_COMMAND="pull-db"; PULL_LABEL="DB だけ（--db-only）"; USE_FILES=0
+elif [[ $FILES_ONLY -eq 1 ]]; then
+  PULL_COMMAND="pull-files"; PULL_LABEL="ファイルだけ（--files-only）"; USE_DB=0
+  [[ -z "$OPT_DB$OPT_USER$OPT_HOST$OPT_PORT" && $OPT_PASS_SET -eq 0 ]] || die "--files-only は DB に書き込まないため、--target-* は指定できません"
+  if is_partial_files_pull; then PARTIAL_FILES=1; fi
+fi
 
 # --secret（接続トークン）を reprint に渡す場合は秘密鍵を扱わない
 USE_SECRET=0
@@ -703,8 +764,9 @@ CFG_WP_DEBUG="$(config_value WP_DEBUG)"   || CFG_WP_DEBUG=""
 CFG_SITEURL="$(wpc option get siteurl --skip-plugins --skip-themes 2>"$WP_ERR")" || CFG_SITEURL=""
 SITEURL_ERR="$(grep -m1 'Error' "$WP_ERR" | tr -d '\r' || true)"
 
-# DB に繋がらないと pull もできないので、--new-site-url の有無に関わらずここで止める
-if [[ "$SITEURL_ERR" == *データベース接続* || "$SITEURL_ERR" == *"database connection"* ]]; then
+# DB に繋がらないと DB の pull もできないので、--new-site-url の有無に関わらずここで止める
+# （--files-only は DB を使わないので、--new-site-url でサイト URL が分かれば続ける）
+if [[ ( $USE_DB -eq 1 || -z "$OPT_URL" ) && ( "$SITEURL_ERR" == *データベース接続* || "$SITEURL_ERR" == *"database connection"* ) ]]; then
   die "DB に接続できません（${SITEURL_ERR}）。${CONFIG_FILE} の DB 設定を確認してください。"
 fi
 
@@ -803,7 +865,9 @@ PHP_SYMLINK_DISABLED=0
 # wp-content がマウントされているとリネームできず、symlink に差し替えられないため同期する
 WP_CONTENT_MODE="none"
 WP_CONTENT_SKIP_REASON="--no-link-wp-content のため"
-if [[ $LINK_WP_CONTENT -eq 1 ]]; then
+if [[ $USE_FILES -ne 1 ]]; then
+  WP_CONTENT_SKIP_REASON="--db-only のため"
+elif [[ $LINK_WP_CONTENT -eq 1 ]]; then
   if ! is_mount_point "$PUBLIC_DIR/wp-content"; then
     WP_CONTENT_MODE="link"
   elif command -v rsync >/dev/null 2>&1; then
@@ -817,16 +881,26 @@ case "$WP_CONTENT_MODE" in
   sync) WP_CONTENT_PLAN="マウントされていて差し替えられないため、pull 後に $FS_ROOT 内の wp-content の中身を rsync で同期する（上書き・削除する元のファイルは ${WORK_DIR}/wp-content.bak-<日時> に退避。直下の symlink はそのまま。pull したファイルと同じだけディスクを使います）" ;;
   *)    WP_CONTENT_PLAN="変更しない（${WP_CONTENT_SKIP_REASON}）" ;;
 esac
+if [[ $PARTIAL_FILES -eq 1 ]]; then
+  case "$WP_CONTENT_MODE" in
+    link) WP_CONTENT_PLAN="切り替えない（一部のファイルだけを取得するため）" ;;
+    sync) WP_CONTENT_PLAN="pull 後に、取得したファイルを rsync で wp-content に追加・上書きする（削除はしない。上書きする元のファイルは ${WORK_DIR}/wp-content.bak-<日時> に退避）" ;;
+  esac
+fi
 
 # ---- 実行するコマンド ---------------------------------------------------
-# reprint pull の引数（秘密は目印のまま。reprint_run で実行する）
-PULL_ARGS=(pull "$REMOTE_ARG"
+# reprint の引数（秘密は目印のまま。reprint_run で実行する）。
+# --new-site-url はファイルだけのときも渡す（CSS 内の URL の書き換えに使われ、前回の pull と違うと reprint がエラーにするため）
+PULL_ARGS=("$PULL_COMMAND" "$REMOTE_ARG"
   --state-dir="$STATE_DIR" --fs-root="$FS_ROOT"
-  --target-engine=mysql --target-host="$TARGET_HOST"
-  --target-db="$TARGET_DB" --target-user="$TARGET_USER" --target-pass="$TARGET_PASS_ARG"
-  --new-site-url="$NEW_URL"
-  --runtime=none --start-runtime=none)
-[[ -n "$TARGET_PORT" ]] && PULL_ARGS+=(--target-port="$TARGET_PORT")
+  --new-site-url="$NEW_URL")
+if [[ $USE_DB -eq 1 ]]; then
+  PULL_ARGS+=(--target-engine=mysql --target-host="$TARGET_HOST"
+    --target-db="$TARGET_DB" --target-user="$TARGET_USER" --target-pass="$TARGET_PASS_ARG")
+  [[ -n "$TARGET_PORT" ]] && PULL_ARGS+=(--target-port="$TARGET_PORT")
+fi
+# pull-db / pull-files には runtime のオプションが無い
+[[ "$PULL_COMMAND" == pull ]] && PULL_ARGS+=(--runtime=none --start-runtime=none)
 [[ -n "$KEY_FILE"    ]] && PULL_ARGS+=(--private-key-path="$KEY_FILE")
 PULL_ARGS+=(${PASSTHRU[@]+"${PASSTHRU[@]}"})
 
@@ -850,15 +924,16 @@ cat >&2 <<EOF
 
   WordPress    : $PUBLIC_DIR
   コピー元     : $(mask_url "$REMOTE")
-  書き込み先 DB: $TARGET_DB  (user=$TARGET_USER host=$TARGET_HOST${TARGET_PORT:+ port=$TARGET_PORT})$( [[ "$TARGET_DB" != "$CFG_DB" ]] && printf '  ※ wp-config の DB_NAME は %s' "$CFG_DB" )
+  対象         : $PULL_LABEL
+  書き込み先 DB: $( if [[ $USE_DB -eq 1 ]]; then printf '%s  (user=%s host=%s%s)' "$TARGET_DB" "$TARGET_USER" "$TARGET_HOST" "${TARGET_PORT:+ port=$TARGET_PORT}"; [[ "$TARGET_DB" == "$CFG_DB" ]] || printf '  ※ wp-config の DB_NAME は %s' "$CFG_DB"; else echo "変更しない"; fi )
   新しい URL   : $NEW_URL
   作業フォルダ : ${WORK_DIR}（パーミッション 700）$( [[ $REPRINT_HOME_IS_TMP -eq 1 ]] && printf '  ※ ホームディレクトリに書き込めないため一時フォルダを使います' )
-  ファイル     : $FS_ROOT  (state: $STATE_DIR)
+  ファイル     : $( [[ $USE_FILES -eq 1 ]] && echo "$FS_ROOT" || echo "取得しない" )  (state: $STATE_DIR)
   reprint.phar : $PHAR_PATH$( [[ $PHAR_MISSING -eq 1 ]] && printf '  ※ 無いため実行時にダウンロードします' )
   PHP          : $PHP_BIN ($PHP_VERSION_LABEL)
   wp-cli       : ${WP_CMD[*]}
   秘密鍵       : ${KEY_LABEL}
-  接頭辞       : wp-config は ${CFG_PREFIX:-不明}。$( [[ $SET_TABLE_PREFIX -eq 1 && "$TARGET_DB" == "$CFG_DB" ]] && echo "コピー元と違えば pull 後に wp-config の table_prefix を合わせる（変更前の wp-config.php は作業フォルダに保存）" || echo "変更しない" )
+  接頭辞       : wp-config は ${CFG_PREFIX:-不明}。$( [[ $USE_DB -eq 1 && $SET_TABLE_PREFIX -eq 1 && "$TARGET_DB" == "$CFG_DB" ]] && echo "コピー元と違えば pull 後に wp-config の table_prefix を合わせる（変更前の wp-config.php は作業フォルダに保存）" || echo "変更しない" )
   デバッグ設定 : $( if [[ $KEEP_DEBUG_SETTINGS -eq 1 || "$CFG_WP_DEBUG" != 1 ]]; then echo "変更しない"; else echo "WP_DEBUG が有効なため、pull 後に画面表示を止める$( [[ "$CFG_WP_DEBUG_LOG" == 1 ]] && printf '（ログは %s/debug.log に出す）' "$WORK_DIR" )"; fi )
   wp-content   : ${WP_CONTENT_PLAN}
 
@@ -871,8 +946,8 @@ fi
 if [[ $REPRINT_HOME_IS_TMP -eq 1 ]]; then
   warn "作業フォルダが一時フォルダ（${REPRINT_HOME}）にあります。サーバーが一時フォルダを消すと、秘密鍵の登録と pull を最初からやり直すことになります。"
 fi
-if [[ $PHP_SYMLINK_DISABLED -eq 1 ]]; then
-  warn "${PHP_BIN} では symlink() が無効です（disable_functions）。コピー元のファイルに symlink があると、reprint pull が途中で止まります。"
+if [[ $USE_FILES -eq 1 && $PHP_SYMLINK_DISABLED -eq 1 ]]; then
+  warn "${PHP_BIN} では symlink() が無効です（disable_functions）。コピー元のファイルに symlink があると、reprint ${PULL_COMMAND} が途中で止まります。"
 fi
 
 if [[ $DRY_RUN -eq 1 ]]; then
@@ -882,7 +957,11 @@ fi
 
 if [[ $ASSUME_YES -ne 1 ]]; then
   can_prompt || die "確認が必要です。非対話で実行する場合は --yes を付けてください。"
-  printf 'DB「%s」の同名テーブルはコピー元の内容で上書きされます。続行しますか? [y/N] ' "$TARGET_DB" >&2
+  if [[ $USE_DB -eq 1 ]]; then
+    printf 'DB「%s」の同名テーブルはコピー元の内容で上書きされます。続行しますか? [y/N] ' "$TARGET_DB" >&2
+  else
+    printf '「%s」のファイルはコピー元の内容で上書きされます（DB は変更しません）。続行しますか? [y/N] ' "$FS_ROOT" >&2
+  fi
   prompt_read ans || ans=""
   [[ "$ans" =~ ^[Yy]([Ee][Ss])?$ ]] || { info "中止しました"; exit 1; }
 fi
@@ -923,7 +1002,7 @@ if [[ -n "$KEY_FILE" ]]; then
 fi
 
 # wp-config と別の DB を使う場合は、無ければ作る（既存 DB には何もしない）
-if [[ "$TARGET_DB" != "$CFG_DB" ]]; then
+if [[ $USE_DB -eq 1 && "$TARGET_DB" != "$CFG_DB" ]]; then
   command -v mysql >/dev/null 2>&1 || die "mysql コマンドが無いため DB「${TARGET_DB}」を確認できません（コントロールパネルで DB を作成してから再実行してください）"
   info "DB「${TARGET_DB}」が無ければ作成します..."
   MYSQL_PWD="$TARGET_PASS" mysql -u"$TARGET_USER" -h "$TARGET_HOST" ${TARGET_PORT:+-P "$TARGET_PORT"} \
@@ -937,17 +1016,20 @@ status=0
 reprint_run "${PULL_ARGS[@]}" || status=$?
 
 if [[ $status -ne 0 ]]; then
+  if show_unfinished_guide "$STATE_DIR/progress.json"; then exit "$status"; fi
   # fs-root にファイルがあるのに state に取得の記録が無いと、再実行しても同じところで止まるため、対処を案内する
   if grep -q 'Filesystem root is not empty and no cursor found' "$STATE_DIR/progress.json" 2>/dev/null; then
-    warn "reprint pull が失敗しました (exit $status)。"
+    warn "reprint ${PULL_COMMAND} が失敗しました (exit $status)。"
     warn "${FS_ROOT} に以前 pull したファイルがありますが、state（${STATE_DIR}）にこの URL での取得の記録がありません。"
     warn "  前回の state が残っていれば ${STATE_DIR} に置き、前回と同じ URL で実行すると続きから同期できます。"
     warn "  最初から取り直す場合は、削除してから再実行してください: rm -rf $(printf '%q' "$(abs_path "$FS_ROOT")")"
     exit "$status"
   fi
-  warn "reprint pull が失敗しました (exit $status)。同じコマンドを再実行すると続きから再開します。"
+  warn "reprint ${PULL_COMMAND} が失敗しました (exit $status)。同じコマンドを再実行すると続きから再開します。"
   warn "（レンタルサーバーの制限で長時間の処理が止められた場合も、再実行で続きから進みます）"
-  warn "DB に接続できないエラーの場合は --target-user / --target-pass / --target-host を確認してください。"
+  if [[ $USE_DB -eq 1 ]]; then
+    warn "DB に接続できないエラーの場合は --target-user / --target-pass / --target-host を確認してください。"
+  fi
   exit "$status"
 fi
 
@@ -962,7 +1044,9 @@ echo >&2
 info "pull が完了しました"
 
 # reprint はコピー元の接頭辞のままテーブルを作るため、wp-config の table_prefix を合わせないとサイトに反映されない
-if [[ -z "$REMOTE_PREFIX" ]]; then
+if [[ $USE_DB -ne 1 ]]; then
+  : # DB を変えていないので、table_prefix も変えない
+elif [[ -z "$REMOTE_PREFIX" ]]; then
   warn "pull-metadata からコピー元のテーブル接頭辞を取得できませんでした。サイトに反映されない場合は、wp-config の table_prefix (${CFG_PREFIX}) と DB のテーブル名を確認してください"
 elif [[ "$REMOTE_PREFIX" != "$CFG_PREFIX" ]]; then
   SET_PREFIX_CMD="$(printf 'wp --path=%q config set table_prefix %q --type=variable' "$PUBLIC_DIR" "$REMOTE_PREFIX")"
@@ -980,14 +1064,19 @@ elif [[ "$REMOTE_PREFIX" != "$CFG_PREFIX" ]]; then
 fi
 
 [[ $KEEP_DEBUG_SETTINGS -eq 1 ]] || adjust_debug_settings
-if [[ "$TARGET_DB" != "$CFG_DB" ]]; then
+if [[ $USE_DB -eq 1 && "$TARGET_DB" != "$CFG_DB" ]]; then
   warn "wp-config の DB_NAME は「${CFG_DB}」のままです。サイトに反映するには:"
   printf '    wp --path=%q config set DB_NAME %q\n' "$PUBLIC_DIR" "$TARGET_DB" >&2
 fi
 
 # ---- wp-content を pull したものに切り替える ---------------------------------
-if [[ -z "$CONTENT_DIR" ]]; then
+if [[ $USE_FILES -ne 1 ]]; then
+  : # ファイルを取得していないので、wp-content は変えない
+elif [[ -z "$CONTENT_DIR" ]]; then
   warn "pull-metadata から wp-content の場所を取得できなかったため、wp-content は切り替えません"
+elif [[ "$WP_CONTENT_MODE" == link && $PARTIAL_FILES -eq 1 && "$(readlink "$PUBLIC_DIR/wp-content")" != "$(link_target_for "$CONTENT_DIR")" ]]; then
+  # 一部しか無い wp-content に切り替えると、テーマやプラグインが無くなりサイトが表示されなくなるため
+  info "取得したのは一部のファイルだけのため、wp-content は切り替えません（取得したファイル: ${FS_ROOT%/}${CONTENT_DIR}）"
 elif [[ "$WP_CONTENT_MODE" == link ]]; then
   link_wp_content "$CONTENT_DIR"
 elif [[ "$WP_CONTENT_MODE" == sync ]]; then
