@@ -7,6 +7,7 @@ WP-CLI を使って、WordPress サイトのコピーや初期設定、点検を
 | スクリプト | 用途 |
 |---|---|
 | [reprint-local.sh](reprint-local.sh) | 公開中のサイトを、[Local](https://localwp.com/) のサイトにコピーする |
+| [reprint-local-pull.sh](reprint-local-pull.sh) | 決まったサイトを、`reprint-local.sh` で繰り返しコピーする |
 | [reprint-rs.sh](reprint-rs.sh) | 公開中のサイトを、共用レンタルサーバーのサイトにコピーする |
 | [reprint-instawp.sh](reprint-instawp.sh) | 公開中のサイトを、InstaWP のサイトにコピーする |
 | [get-remote-wp.sh](get-remote-wp.sh) | All-in-One WP Migration のバックアップを URL から復元する |
@@ -56,6 +57,25 @@ curl -fsSL https://raw.githubusercontent.com/web-soudan/wp-cli-utility/main/repr
 ```
 
 `bash -s --` を省くと、オプションがスクリプトに渡りません。また、コピー元の URL はオプションより前に書いてください。
+
+### 同じサイトを繰り返しコピーする（reprint-local-pull.sh）
+
+コピー元と Local のサイトの組み合わせが決まっているときは、`reprint-local-pull.sh` を使うと、サイト名と URL を毎回入力せずに済みます。
+
+1. `reprint-local.sh` を、`reprint-local` コマンドとして使えるようにします。
+
+   ```bash
+   ln -s /path/to/wp-cli-utility/reprint-local.sh /usr/local/bin/reprint-local
+   ```
+
+2. `reprint-local-pull.sh` をコピーし、ファイル内の `SITE`（Local のサイトのフォルダ名）と `REMOTE`（コピー元の URL）を書き換えます。`REMOTE` にパスワードを書いたファイルは、公開リポジトリにコミットしないでください。
+3. コピーしたファイルを実行します。両方、DB だけ、ファイルだけのどれをコピーするかを、メニューで選べます。
+
+   ```bash
+   ./reprint-local-pull.sh
+   ```
+
+`--full`（両方）、`--db-only`、`--files-only` を付けると、メニューを省けます。`--dry-run` などのほかのオプションも使えます。
 
 ### 初回は鍵を登録する
 
