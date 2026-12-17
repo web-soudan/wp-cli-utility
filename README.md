@@ -1,5 +1,7 @@
 # wp-cli-utility
 
+日本語 | [English](README.en.md)
+
 WP-CLI を使って、WordPress サイトのコピーや初期設定、点検を行うシェルスクリプト集です。
 
 | スクリプト | 用途 |
