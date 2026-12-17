@@ -7,6 +7,7 @@ A collection of shell scripts that use WP-CLI to copy, set up, and check WordPre
 | Script | Purpose |
 |---|---|
 | [reprint-local.sh](reprint-local.sh) | Copy a live site to a [Local](https://localwp.com/) site |
+| [reprint-local-pull.sh](reprint-local-pull.sh) | Copy the same site repeatedly with `reprint-local.sh` |
 | [reprint-rs.sh](reprint-rs.sh) | Copy a live site to a site on shared hosting |
 | [reprint-instawp.sh](reprint-instawp.sh) | Copy a live site to an InstaWP site |
 | [get-remote-wp.sh](get-remote-wp.sh) | Restore an All-in-One WP Migration backup from a URL |
@@ -58,6 +59,25 @@ curl -fsSL https://raw.githubusercontent.com/web-soudan/wp-cli-utility/main/repr
 ```
 
 Keep `bash -s --` as shown; without it, the options are not passed to the script. The source URL must come before the options.
+
+### Copying the same site repeatedly (reprint-local-pull.sh)
+
+If you always copy the same source site to the same Local site, `reprint-local-pull.sh` saves you from typing the site name and URL each time.
+
+1. Make `reprint-local.sh` available as the `reprint-local` command.
+
+   ```bash
+   ln -s /path/to/wp-cli-utility/reprint-local.sh /usr/local/bin/reprint-local
+   ```
+
+2. Make a copy of `reprint-local-pull.sh`, and edit `SITE` (the folder name of the Local site) and `REMOTE` (the source URL) in it. If `REMOTE` contains a password, do not commit the file to a public repository.
+3. Run your copy. A menu lets you choose whether to copy everything, only the database, or only the files.
+
+   ```bash
+   ./reprint-local-pull.sh
+   ```
+
+To skip the menu, add `--full` (everything), `--db-only`, or `--files-only`. Other options, such as `--dry-run`, also work.
 
 ### Registering a key on the first run
 
